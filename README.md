@@ -4,17 +4,17 @@ English | [中文](README_zh.md)
 
 > Note: This is a SHA-256 Git repository. This does not affect usage, but developers should take extra care.
 
-Automatically rerun GitHub Actions jobs that fail due to platform-side **`Internal server error`** (queue timeout / no runner assigned), while **avoiding reruns of jobs that fail for other reasons** (code errors, failing unit tests, timeouts, etc.).
+Automatically rerun GitHub Actions jobs that fail due to platform-side **`Internal server error`** (queue timeout / no runner assigned), with mixed failures skipped by default.
 
 ## Features
 
 - **Precise platform-error detection**: Only triggers a rerun for jobs where `conclusion: failure`, `steps` is empty, no runner was assigned (`runner_id` is empty/`0` and `runner_name` is empty), and a failure-level check-run annotation matches the configured error patterns.
-- **Avoids rerunning unrelated failures**: Defaults to `mixed-failure-strategy: skip`, which skips the run if the same attempt contains failed jobs caused by non-platform errors. Also supports `single-job` (reruns only the single internal-error job when exactly 1 exists) and `rerun-all-failed`.
+- **Avoids rerunning unrelated failures**: Defaults to `mixed-failure-strategy: skip`, which skips the run if the same attempt contains failed jobs caused by non-platform errors. Opting into `single-job` allows GitHub to rerun dependent jobs too. `rerun-all-failed` retries all failed jobs.
 - **Configurable retry count and interval (stateless)**: Defaults to **3 immediate retries with no delay** (`attempt 2..4`), followed by **1 retry every 15 minutes for up to 5 more failures** (`attempt 5..9`, up to 8 retries total). Calculated directly from `run_attempt` and the previous failed job's `completed_at`—no external storage or `sleep` burning runner minutes.
 - **Two scoping modes**:
   - **Default**: Explicitly list the workflows to monitor (`all-workflows: false` + `workflows`).
   - **Optional**: Enable `all-workflows: true` with a `schedule`-only trigger to scan the entire repository (automatically excludes the watcher workflow itself).
-- **Safe and idempotent**: Never checks out or executes PR code; includes `dry-run` mode, concurrency race handling (`409` / `already running`), and guards for GitHub's 30-day window and 50-rerun limit.
+- **Rerun safeguards** include a final check of the attempt, status and conclusion, `dry-run` mode, and guards for GitHub's 30-day window and 50-rerun limit. The watcher never checks out or executes PR code.
 
 ## Usage
 
@@ -114,7 +114,7 @@ jobs:
 | `immediate-retries` | `"3"` | Number of immediate reruns (no delay) after the initial failure. |
 | `delayed-retries` | `"5"` | Number of additional reruns spaced by `retry-interval` after immediate retries are exhausted. |
 | `retry-interval` | `"15m"` | Minimum delay between retries during the delayed phase (supports `s`/`m`/`h`/`d` or plain seconds). |
-| `mixed-failure-strategy` | `"skip"` | Strategy when an attempt contains both internal-error jobs and other failed jobs: `skip` / `single-job` / `rerun-all-failed`. |
+| `mixed-failure-strategy` | `"skip"` | For mixed failures, `skip` skips the attempt. `single-job` opts into rerunning exactly one internal-error job **and its dependents**, including unrelated failures. `rerun-all-failed` retries all failed jobs. |
 | `error-patterns` | Built-in regexes | Newline-separated case-insensitive regular expressions. Defaults to `Internal server error\.?` and `The job was not acquired by Runner .* even after multiple attempts`. |
 | `include-startup-failure` | `"false"` | Whether to also inspect runs with `conclusion: startup_failure` (only reruns when qualifying failed jobs are found, avoiding YAML syntax errors). |
 | `lookback-window` | `"24h"` | In scan mode, only inspects workflow runs created within this time window. |
@@ -132,12 +132,16 @@ jobs:
 | `skipped-count` | Number of skipped runs |
 | `results` | JSON array containing each run's decision, failed job IDs, retry phase, and `nextEligibleAt` |
 
-## Key Platform Limitations
+During scans, an individual run that returns HTTP 404, 410 or 422 during evaluation is recorded as `skipped` with a reason such as `run-api-error:404`. The scan continues. Authentication, permission and rate limit errors still fail the action. A missing or invalid `check_run_url` leaves a candidate job unverified and counts it among other failures.
 
-1. **Mixed failures with 2 or more internal-error jobs**: Each call to GitHub's REST API endpoint `POST /actions/jobs/{job_id}/rerun` creates a new `attempt`, so immediately attempting to rerun a second job returns `403 Only jobs from the current attempt can be re-run`. As a result, the default `mixed-failure-strategy: skip` is the strictest option for ensuring unrelated failures are never rerun; `single-job` reruns the internal-error job only when there is exactly 1.
-2. **`GITHUB_TOKEN` event-triggering limit**: To prevent infinite loops, events triggered with the default `GITHUB_TOKEN` generally do not start new workflow runs. Keep the dual-trigger configuration above (so `schedule` acts as a fallback and drives delayed retries), or pass a GitHub App installation token / fine-grained PAT if needed.
-3. **`schedule` jitter**: GitHub Actions scheduled workflows can be delayed by several minutes during peak load, so `retry-interval: 15m` means "at least 15 minutes apart."
-4. **Watcher permissions**: Always grant `checks: read` explicitly; otherwise reading check-run annotations fails with `403`.
+## Known limitations
+
+1. **Dependent jobs.** GitHub [reruns dependent jobs](https://docs.github.com/en/rest/actions/workflow-runs#re-run-a-job-from-a-workflow-run) along with the selected job. With `single-job`, even a downstream `if: always()` report that failed independently can run again. The action warns before requesting this rerun, including in dry runs. For mixed failures, it skips attempts with multiple internal-error jobs because rerunning the first creates a new attempt. Keep `skip` if unrelated failures must be excluded.
+2. **Concurrent reruns.** A changed attempt, status or conclusion results in `already-running-or-superseded`. The [failed-jobs API](https://docs.github.com/en/rest/actions/workflow-runs#re-run-failed-jobs-from-a-workflow-run) accepts a run ID without an expected attempt number. Another actor can still complete a new attempt between the final check and the rerun request.
+3. **High-volume scans.** Both scan modes request `status=failure` by default. Enabling `include-startup-failure` requires scanning completed runs and can consume more API requests. The action splits searches at [GitHub's 1,000-result limit](https://docs.github.com/en/rest/actions/workflow-runs#list-workflow-runs-for-a-repository) into smaller time ranges. If more than 1,000 results match in one second, some runs can remain hidden.
+4. **`GITHUB_TOKEN` event-triggering limit**: To prevent infinite loops, events triggered with the default `GITHUB_TOKEN` generally do not start new workflow runs. Keep the dual-trigger configuration above (so `schedule` acts as a fallback and drives delayed retries), or pass a GitHub App installation token / fine-grained PAT if needed.
+5. **`schedule` jitter**: GitHub Actions scheduled workflows can be delayed by several minutes during peak load, so `retry-interval: 15m` means "at least 15 minutes apart."
+6. **Watcher permissions**: Always grant `checks: read` explicitly; otherwise reading check-run annotations fails with `403`.
 
 ## Local Development (pnpm)
 

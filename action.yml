@@ -1,5 +1,5 @@
 name: 'Rerun if Internal Server Error'
-description: 'Automatically rerun GitHub Actions jobs that failed due to GitHub-side Internal server error (runner queue timeout / no runner assigned), without rerunning jobs that failed for other reasons.'
+description: 'Automatically rerun GitHub Actions jobs that failed due to GitHub-side Internal server error (runner queue timeout / no runner assigned). Skips mixed failures by default.'
 author: 'rerun-if-internal'
 
 inputs:
@@ -32,7 +32,7 @@ inputs:
     required: false
     default: '15m'
   mixed-failure-strategy:
-    description: 'How to handle an attempt with both internal-error jobs and other-cause failed jobs: skip (default), single-job, or rerun-all-failed.'
+    description: 'Mixed failures default to skip. With single-job you opt in to rerunning one internal-error job and its dependents, which may include unrelated failures. Use rerun-all-failed to retry all failed jobs.'
     required: false
     default: 'skip'
   error-patterns:

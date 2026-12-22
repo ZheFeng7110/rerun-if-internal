@@ -11,6 +11,7 @@ import { parseErrorPatterns } from '../src/config.js';
 function makeJob(overrides: Partial<WorkflowJobSummary> = {}): WorkflowJobSummary {
   return {
     id: 1,
+    check_run_id: 101,
     name: 'build',
     conclusion: 'failure',
     completed_at: '2026-12-22T12:00:00Z',

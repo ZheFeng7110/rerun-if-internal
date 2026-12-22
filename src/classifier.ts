@@ -8,6 +8,7 @@ export interface WorkflowJobStep {
 
 export interface WorkflowJobSummary {
   id: number;
+  check_run_id: number | null;
   name: string;
   conclusion: string | null;
   completed_at: string | null;
@@ -27,12 +28,10 @@ export interface JobClassification {
   ignoredJobs: WorkflowJobSummary[];
 }
 
-export interface RerunPlan {
-  action: 'rerun-failed-jobs' | 'rerun-job' | 'skip';
-  reason: string;
-  jobId?: number;
-  warnMixedFailure?: boolean;
-}
+export type RerunPlan =
+  | { action: 'skip'; reason: string }
+  | { action: 'rerun-failed-jobs'; reason: string; warnMixedFailure?: boolean }
+  | { action: 'rerun-job'; reason: string; jobId: number };
 
 export interface CandidateCheckResult {
   candidate: boolean;
@@ -97,6 +96,7 @@ export function decideRerunPlan(
         reason: 'mixed-failure-skipped',
       };
     case 'single-job': {
+      // This opt-in selects one root job. GitHub also reruns its dependents.
       if (classification.internalErrorJobs.length === 1) {
         const only = classification.internalErrorJobs[0]!;
         return {

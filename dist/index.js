@@ -24797,32 +24797,79 @@ function parseConfig(inputs) {
 }
 
 // src/github-client.ts
-var MAX_SCAN_PAGES = 20;
-function createOctokitClient(token, owner, repo) {
-  const octokit = getOctokit(token);
+var PAGE_SIZE = 100;
+var SEARCH_LIMIT = 1e3;
+function checkRunId(url) {
+  const path = url && URL.parse(url)?.pathname;
+  const match = path && /\/check-runs\/(\d+)\/?$/.exec(path);
+  const id = match ? Number(match[1]) : NaN;
+  return Number.isSafeInteger(id) && id > 0 ? id : null;
+}
+function isoSecond(seconds) {
+  return new Date(seconds * 1e3).toISOString().replace(".000Z", "Z");
+}
+function createOctokitClient(token, owner, repo, options) {
+  const octokit = getOctokit(token, options);
+  const actions = octokit.rest.actions;
+  function summarizeRun(run) {
+    return {
+      id: run.id,
+      workflow_id: run.workflow_id,
+      name: run.name ?? "",
+      path: run.path,
+      status: run.status,
+      conclusion: run.conclusion,
+      run_attempt: run.run_attempt ?? 1,
+      created_at: run.created_at,
+      updated_at: run.updated_at,
+      html_url: run.html_url
+    };
+  }
+  async function listCompletedRuns(createdSinceIso, createdUntilMs = Date.now(), maxRuns, allowedConclusions, workflowId, excludeWorkflow) {
+    const results = /* @__PURE__ */ new Map();
+    const status = allowedConclusions.size === 1 && allowedConclusions.has("failure") ? "failure" : "completed";
+    async function scanRange(from, through) {
+      if (results.size >= maxRuns || from > through) return;
+      const created = `${isoSecond(from)}..${isoSecond(through)}`;
+      for (let page = 1; page * PAGE_SIZE <= SEARCH_LIMIT; page++) {
+        const params = { owner, repo, status, created, per_page: PAGE_SIZE, page };
+        const { data } = workflowId === void 0 ? await actions.listWorkflowRunsForRepo(params) : await actions.listWorkflowRuns({ ...params, workflow_id: workflowId });
+        for (const raw of data.workflow_runs) {
+          if (!raw.conclusion || !allowedConclusions.has(raw.conclusion)) continue;
+          const run = summarizeRun(raw);
+          if (excludeWorkflow?.(run)) continue;
+          results.set(run.id, run);
+          if (results.size >= maxRuns) return;
+        }
+        if (page === 1 && data.total_count >= SEARCH_LIMIT && from < through) {
+          const middle = Math.floor((from + through) / 2);
+          await scanRange(middle + 1, through);
+          await scanRange(from, middle);
+          return;
+        }
+        if (data.workflow_runs.length < PAGE_SIZE) return;
+        if (page * PAGE_SIZE === SEARCH_LIMIT) {
+          warning(
+            `GitHub search reached ${SEARCH_LIMIT} runs in ${created}. Some runs may be missing.`
+          );
+        }
+        if (page * PAGE_SIZE >= data.total_count) return;
+      }
+    }
+    await scanRange(
+      Math.ceil(Date.parse(createdSinceIso) / 1e3),
+      Math.floor(createdUntilMs / 1e3)
+    );
+    return [...results.values()];
+  }
   return {
     async getWorkflowRun(runId) {
-      const { data } = await octokit.rest.actions.getWorkflowRun({
-        owner,
-        repo,
-        run_id: runId
-      });
-      return {
-        id: data.id,
-        workflow_id: data.workflow_id,
-        name: data.name ?? "",
-        path: data.path,
-        status: data.status,
-        conclusion: data.conclusion,
-        run_attempt: data.run_attempt ?? 1,
-        created_at: data.created_at,
-        updated_at: data.updated_at,
-        html_url: data.html_url
-      };
+      const { data } = await actions.getWorkflowRun({ owner, repo, run_id: runId });
+      return summarizeRun(data);
     },
     async listWorkflows() {
       const workflows = await octokit.paginate(
-        octokit.rest.actions.listRepoWorkflows,
+        actions.listRepoWorkflows,
         { owner, repo, per_page: 100 }
       );
       return workflows.map((wf) => ({
@@ -24832,74 +24879,15 @@ function createOctokitClient(token, owner, repo) {
         state: wf.state
       }));
     },
-    async listCompletedRunsForWorkflow(workflowId, createdSinceIso, maxRuns, allowedConclusions) {
-      const results = [];
-      for (let page = 1; page <= MAX_SCAN_PAGES && results.length < maxRuns; page += 1) {
-        const { data } = await octokit.rest.actions.listWorkflowRuns({
-          owner,
-          repo,
-          workflow_id: workflowId,
-          status: "completed",
-          created: `>=${createdSinceIso}`,
-          per_page: 100,
-          page
-        });
-        for (const run of data.workflow_runs) {
-          if (results.length >= maxRuns) break;
-          if (!run.conclusion || !allowedConclusions.has(run.conclusion)) continue;
-          results.push({
-            id: run.id,
-            workflow_id: run.workflow_id,
-            name: run.name ?? "",
-            path: run.path,
-            status: run.status,
-            conclusion: run.conclusion,
-            run_attempt: run.run_attempt ?? 1,
-            created_at: run.created_at,
-            updated_at: run.updated_at,
-            html_url: run.html_url
-          });
-        }
-        if (data.workflow_runs.length < 100) break;
-      }
-      return results;
+    listCompletedRunsForWorkflow(workflowId, since, maxRuns, allowed, until) {
+      return listCompletedRuns(since, until, maxRuns, allowed, workflowId);
     },
-    async listCompletedRunsForRepo(createdSinceIso, maxRuns, allowedConclusions, excludeWorkflow) {
-      const results = [];
-      for (let page = 1; page <= MAX_SCAN_PAGES && results.length < maxRuns; page += 1) {
-        const { data } = await octokit.rest.actions.listWorkflowRunsForRepo({
-          owner,
-          repo,
-          status: "completed",
-          created: `>=${createdSinceIso}`,
-          per_page: 100,
-          page
-        });
-        for (const raw of data.workflow_runs) {
-          if (results.length >= maxRuns) break;
-          if (!raw.conclusion || !allowedConclusions.has(raw.conclusion)) continue;
-          const run = {
-            id: raw.id,
-            workflow_id: raw.workflow_id,
-            name: raw.name ?? "",
-            path: raw.path,
-            status: raw.status,
-            conclusion: raw.conclusion,
-            run_attempt: raw.run_attempt ?? 1,
-            created_at: raw.created_at,
-            updated_at: raw.updated_at,
-            html_url: raw.html_url
-          };
-          if (excludeWorkflow(run)) continue;
-          results.push(run);
-        }
-        if (data.workflow_runs.length < 100) break;
-      }
-      return results;
+    listCompletedRunsForRepo(since, maxRuns, allowed, exclude, until) {
+      return listCompletedRuns(since, until, maxRuns, allowed, void 0, exclude);
     },
     async listJobsForAttempt(runId, attemptNumber) {
       const jobs = await octokit.paginate(
-        octokit.rest.actions.listJobsForWorkflowRunAttempt,
+        actions.listJobsForWorkflowRunAttempt,
         {
           owner,
           repo,
@@ -24910,6 +24898,7 @@ function createOctokitClient(token, owner, repo) {
       );
       return jobs.map((job) => ({
         id: job.id,
+        check_run_id: checkRunId(job.check_run_url),
         name: job.name,
         conclusion: job.conclusion,
         completed_at: job.completed_at,
@@ -24918,13 +24907,13 @@ function createOctokitClient(token, owner, repo) {
         steps: job.steps
       }));
     },
-    async listAnnotations(checkRunId) {
+    async listAnnotations(checkRunId2) {
       const annotations = await octokit.paginate(
         octokit.rest.checks.listAnnotations,
         {
           owner,
           repo,
-          check_run_id: checkRunId,
+          check_run_id: checkRunId2,
           per_page: 100
         }
       );
@@ -24934,14 +24923,14 @@ function createOctokitClient(token, owner, repo) {
       }));
     },
     async rerunFailedJobs(runId) {
-      await octokit.rest.actions.reRunWorkflowFailedJobs({
+      await actions.reRunWorkflowFailedJobs({
         owner,
         repo,
         run_id: runId
       });
     },
     async rerunJob(jobId) {
-      await octokit.rest.actions.reRunJobForWorkflowRun({
+      await actions.reRunJobForWorkflowRun({
         owner,
         repo,
         job_id: jobId
@@ -25101,27 +25090,11 @@ function evaluateRetryPolicy(input) {
 
 // src/runner.ts
 function normalizePath(p) {
-  return p.trim().replace(/\\/g, "/").replace(/^\.\//, "").toLowerCase();
-}
-function pathBasename(p) {
-  const normalized = normalizePath(p);
-  const idx = normalized.lastIndexOf("/");
-  return idx >= 0 ? normalized.slice(idx + 1) : normalized;
+  return p.trim().replace(/\\/g, "/").replace(/^\.\//, "").toLowerCase().replace(/^[^/]+\/[^/]+\/(?=\.github\/workflows\/)/, "").replace(/(\.ya?ml)@.*$/, "$1");
 }
 function extractSelfWorkflowIdentity(workflowName, workflowRef) {
-  if (workflowRef) {
-    const marker = "/.github/workflows/";
-    const markerIdx = workflowRef.indexOf(marker);
-    if (markerIdx >= 0) {
-      const rest = workflowRef.slice(markerIdx + 1);
-      const atIdx = rest.indexOf("@");
-      const extractedPath = atIdx >= 0 ? rest.slice(0, atIdx) : rest;
-      if (extractedPath.length > 0) {
-        return { name: workflowName, path: extractedPath };
-      }
-    }
-  }
-  return { name: workflowName };
+  const path = normalizePath(workflowRef ?? "");
+  return path.startsWith(".github/workflows/") ? { name: workflowName, path } : { name: workflowName };
 }
 function isSelfWorkflow(workflow, self) {
   if (self.path) {
@@ -25131,7 +25104,7 @@ function isSelfWorkflow(workflow, self) {
 }
 function matchesWorkflowSelector(workflow, selectors) {
   const normalizedPath = normalizePath(workflow.path);
-  const baseName = pathBasename(workflow.path);
+  const baseName = normalizedPath.slice(normalizedPath.lastIndexOf("/") + 1);
   const normalizedName = workflow.name.trim().toLowerCase();
   return selectors.some((rawSelector) => {
     const selector = normalizePath(rawSelector);
@@ -25170,8 +25143,8 @@ function allowedConclusionsFor(config) {
   }
   return allowed;
 }
-async function evaluateRun(run, config, client, context3, logger, nowMs, checkSelector) {
-  const baseResult = {
+function runResultBase(run) {
+  return {
     runId: run.id,
     workflowName: run.name,
     workflowPath: run.path,
@@ -25179,6 +25152,9 @@ async function evaluateRun(run, config, client, context3, logger, nowMs, checkSe
     internalErrorJobIds: [],
     otherFailedJobIds: []
   };
+}
+async function evaluateRun(run, config, client, context3, logger, nowMs, checkSelector) {
+  const baseResult = runResultBase(run);
   if (isSelfWorkflow(run, context3.self)) {
     return { ...baseResult, decision: "skipped", reason: "self-workflow" };
   }
@@ -25239,7 +25215,14 @@ async function evaluateRun(run, config, client, context3, logger, nowMs, checkSe
       }
       continue;
     }
-    const annotations = await client.listAnnotations(job.id);
+    if (job.check_run_id == null) {
+      logger.warning(
+        `Run #${run.id} job #${job.id} has no valid check_run_url. Cannot verify its failure.`
+      );
+      classification.otherFailedJobs.push({ job, reason: "missing-check-run-id" });
+      continue;
+    }
+    const annotations = await client.listAnnotations(job.check_run_id);
     const matched = findMatchingFailureAnnotation(
       annotations,
       config.errorPatterns
@@ -25268,7 +25251,7 @@ async function evaluateRun(run, config, client, context3, logger, nowMs, checkSe
       reason: plan.reason
     };
   }
-  const relevantTimestamps = plan.warnMixedFailure ? [
+  const relevantTimestamps = plan.action === "rerun-failed-jobs" && plan.warnMixedFailure ? [
     ...classification.internalErrorJobs.map((x) => x.job.completed_at),
     ...classification.otherFailedJobs.map((x) => x.job.completed_at)
   ] : classification.internalErrorJobs.map((x) => x.job.completed_at);
@@ -25295,7 +25278,24 @@ async function evaluateRun(run, config, client, context3, logger, nowMs, checkSe
       ...retryDecision.reason === "waiting-for-interval" ? { nextEligibleAt: retryDecision.nextEligibleAt } : {}
     };
   }
-  if (plan.warnMixedFailure) {
+  const latest = await client.getWorkflowRun(run.id);
+  if (latest.run_attempt !== run.run_attempt || latest.status !== "completed" || latest.conclusion !== run.conclusion) {
+    logger.warning(
+      `Run #${run.id} changed after inspection (attempt ${run.run_attempt} -> ${latest.run_attempt}, status=${latest.status}, conclusion=${latest.conclusion}). Skipping.`
+    );
+    return {
+      ...baseResult,
+      internalErrorJobIds,
+      otherFailedJobIds,
+      decision: "skipped",
+      reason: "already-running-or-superseded"
+    };
+  }
+  if (plan.action === "rerun-job") {
+    logger.warning(
+      `Run #${run.id} uses mixed-failure-strategy=single-job. GitHub reruns job #${plan.jobId} and its dependent jobs, including any that failed for unrelated reasons.`
+    );
+  } else if (plan.warnMixedFailure) {
     logger.warning(
       `Run #${run.id} has mixed failures (${otherFailedJobIds.length} non-internal failed job(s)); rerunning all failed jobs due to mixed-failure-strategy=rerun-all-failed.`
     );
@@ -25311,13 +25311,13 @@ async function evaluateRun(run, config, client, context3, logger, nowMs, checkSe
       decision: "would-rerun",
       reason: plan.reason,
       rerunMode: plan.action,
-      ...plan.jobId !== void 0 ? { rerunJobId: plan.jobId } : {},
+      ...plan.action === "rerun-job" ? { rerunJobId: plan.jobId } : {},
       retryStage: retryDecision.stage,
       retryNumber: retryDecision.retryNumber
     };
   }
   try {
-    if (plan.action === "rerun-job" && plan.jobId !== void 0) {
+    if (plan.action === "rerun-job") {
       await client.rerunJob(plan.jobId);
     } else {
       await client.rerunFailedJobs(run.id);
@@ -25348,7 +25348,7 @@ async function evaluateRun(run, config, client, context3, logger, nowMs, checkSe
     decision: "rerun",
     reason: plan.reason,
     rerunMode: plan.action,
-    ...plan.jobId !== void 0 ? { rerunJobId: plan.jobId } : {},
+    ...plan.action === "rerun-job" ? { rerunJobId: plan.jobId } : {},
     retryStage: retryDecision.stage,
     retryNumber: retryDecision.retryNumber
   };
@@ -25415,7 +25415,8 @@ async function runAction(config, client, context3, logger) {
       createdSinceIso,
       config.maxRunsPerScan,
       allowedConclusions,
-      (run) => isSelfWorkflow(run, context3.self)
+      (run) => isSelfWorkflow(run, context3.self),
+      nowMs
     );
   } else {
     logger.info(
@@ -25449,7 +25450,8 @@ async function runAction(config, client, context3, logger) {
         wfId,
         createdSinceIso,
         config.maxRunsPerScan,
-        allowedConclusions
+        allowedConclusions,
+        nowMs
       );
       for (const run of wfRuns) {
         dedupedRuns.set(run.id, run);
@@ -25460,7 +25462,21 @@ async function runAction(config, client, context3, logger) {
   logger.info(`Found ${runsToEvaluate.length} candidate workflow run(s) to evaluate.`);
   const results = [];
   for (const run of runsToEvaluate) {
-    const res = await evaluateRun(run, config, client, context3, logger, nowMs, false);
+    let res;
+    try {
+      res = await evaluateRun(run, config, client, context3, logger, nowMs, false);
+    } catch (err) {
+      const status = err?.status;
+      if (status !== 404 && status !== 410 && status !== 422) throw err;
+      logger.warning(
+        `Skipping run #${run.id} after GitHub API error ${status}: ${err instanceof Error ? err.message : String(err)}`
+      );
+      res = {
+        ...runResultBase(run),
+        decision: "skipped",
+        reason: `run-api-error:${status}`
+      };
+    }
     logger.info(
       `Run #${res.runId} (${res.workflowName}, attempt ${res.attempt}): ${res.decision} (${res.reason})${res.nextEligibleAt ? ` nextEligibleAt=${res.nextEligibleAt}` : ""}`
     );

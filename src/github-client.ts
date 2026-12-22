@@ -1,3 +1,4 @@
+import * as core from '@actions/core';
 import * as github from '@actions/github';
 import type { CheckRunAnnotation, WorkflowJobSummary } from './classifier.js';
 
@@ -29,12 +30,14 @@ export interface GitHubApiClient {
     createdSinceIso: string,
     maxRuns: number,
     allowedConclusions: Set<string>,
+    createdUntilMs?: number,
   ): Promise<WorkflowRunSummary[]>;
   listCompletedRunsForRepo(
     createdSinceIso: string,
     maxRuns: number,
     allowedConclusions: Set<string>,
     excludeWorkflow: (run: WorkflowRunSummary) => boolean,
+    createdUntilMs?: number,
   ): Promise<WorkflowRunSummary[]>;
   listJobsForAttempt(
     runId: number,
@@ -45,39 +48,112 @@ export interface GitHubApiClient {
   rerunJob(jobId: number): Promise<void>;
 }
 
-const MAX_SCAN_PAGES = 20;
+const PAGE_SIZE = 100;
+const SEARCH_LIMIT = 1000;
+
+function checkRunId(url: string | null | undefined): number | null {
+  const path = url && URL.parse(url)?.pathname;
+  const match = path && /\/check-runs\/(\d+)\/?$/.exec(path);
+  const id = match ? Number(match[1]) : NaN;
+  return Number.isSafeInteger(id) && id > 0 ? id : null;
+}
+
+function isoSecond(seconds: number): string {
+  return new Date(seconds * 1000).toISOString().replace('.000Z', 'Z');
+}
 
 export function createOctokitClient(
   token: string,
   owner: string,
   repo: string,
+  options?: Parameters<typeof github.getOctokit>[1],
 ): GitHubApiClient {
-  const octokit = github.getOctokit(token);
+  const octokit = github.getOctokit(token, options);
+  const actions = octokit.rest.actions;
+
+  type RawRun = Awaited<ReturnType<typeof actions.getWorkflowRun>>['data'];
+
+  function summarizeRun(run: RawRun): WorkflowRunSummary {
+    return {
+      id: run.id,
+      workflow_id: run.workflow_id,
+      name: run.name ?? '',
+      path: run.path,
+      status: run.status,
+      conclusion: run.conclusion,
+      run_attempt: run.run_attempt ?? 1,
+      created_at: run.created_at,
+      updated_at: run.updated_at,
+      html_url: run.html_url,
+    };
+  }
+
+  async function listCompletedRuns(
+    createdSinceIso: string,
+    createdUntilMs = Date.now(),
+    maxRuns: number,
+    allowedConclusions: Set<string>,
+    workflowId?: number,
+    excludeWorkflow?: (run: WorkflowRunSummary) => boolean,
+  ): Promise<WorkflowRunSummary[]> {
+    const results = new Map<number, WorkflowRunSummary>();
+    // startup_failure isn't a supported REST status filter.
+    const status =
+      allowedConclusions.size === 1 && allowedConclusions.has('failure')
+        ? 'failure'
+        : 'completed';
+
+    async function scanRange(from: number, through: number): Promise<void> {
+      if (results.size >= maxRuns || from > through) return;
+      const created = `${isoSecond(from)}..${isoSecond(through)}`;
+      for (let page = 1; page * PAGE_SIZE <= SEARCH_LIMIT; page++) {
+        const params = { owner, repo, status, created, per_page: PAGE_SIZE, page } as const;
+        const { data } = workflowId === undefined
+          ? await actions.listWorkflowRunsForRepo(params)
+          : await actions.listWorkflowRuns({ ...params, workflow_id: workflowId });
+
+        for (const raw of data.workflow_runs) {
+          if (!raw.conclusion || !allowedConclusions.has(raw.conclusion)) continue;
+          const run = summarizeRun(raw);
+          if (excludeWorkflow?.(run)) continue;
+          results.set(run.id, run);
+          if (results.size >= maxRuns) return;
+        }
+
+        // GitHub caps filtered searches, even when more pages would be needed.
+        // Re-query disjoint, inclusive seconds newest first. Deduplicate the probe page.
+        if (page === 1 && data.total_count >= SEARCH_LIMIT && from < through) {
+          const middle = Math.floor((from + through) / 2);
+          await scanRange(middle + 1, through);
+          await scanRange(from, middle);
+          return;
+        }
+        if (data.workflow_runs.length < PAGE_SIZE) return;
+        if (page * PAGE_SIZE === SEARCH_LIMIT) {
+          core.warning(
+            `GitHub search reached ${SEARCH_LIMIT} runs in ${created}. Some runs may be missing.`,
+          );
+        }
+        if (page * PAGE_SIZE >= data.total_count) return;
+      }
+    }
+
+    await scanRange(
+      Math.ceil(Date.parse(createdSinceIso) / 1000),
+      Math.floor(createdUntilMs / 1000),
+    );
+    return [...results.values()];
+  }
 
   return {
     async getWorkflowRun(runId: number): Promise<WorkflowRunSummary> {
-      const { data } = await octokit.rest.actions.getWorkflowRun({
-        owner,
-        repo,
-        run_id: runId,
-      });
-      return {
-        id: data.id,
-        workflow_id: data.workflow_id,
-        name: data.name ?? '',
-        path: data.path,
-        status: data.status,
-        conclusion: data.conclusion,
-        run_attempt: data.run_attempt ?? 1,
-        created_at: data.created_at,
-        updated_at: data.updated_at,
-        html_url: data.html_url,
-      };
+      const { data } = await actions.getWorkflowRun({ owner, repo, run_id: runId });
+      return summarizeRun(data);
     },
 
     async listWorkflows(): Promise<WorkflowDefinition[]> {
       const workflows = await octokit.paginate(
-        octokit.rest.actions.listRepoWorkflows,
+        actions.listRepoWorkflows,
         { owner, repo, per_page: 100 },
       );
       return workflows.map((wf) => ({
@@ -88,81 +164,12 @@ export function createOctokitClient(
       }));
     },
 
-    async listCompletedRunsForWorkflow(
-      workflowId: number,
-      createdSinceIso: string,
-      maxRuns: number,
-      allowedConclusions: Set<string>,
-    ): Promise<WorkflowRunSummary[]> {
-      const results: WorkflowRunSummary[] = [];
-      for (let page = 1; page <= MAX_SCAN_PAGES && results.length < maxRuns; page += 1) {
-        const { data } = await octokit.rest.actions.listWorkflowRuns({
-          owner,
-          repo,
-          workflow_id: workflowId,
-          status: 'completed',
-          created: `>=${createdSinceIso}`,
-          per_page: 100,
-          page,
-        });
-        for (const run of data.workflow_runs) {
-          if (results.length >= maxRuns) break;
-          if (!run.conclusion || !allowedConclusions.has(run.conclusion)) continue;
-          results.push({
-            id: run.id,
-            workflow_id: run.workflow_id,
-            name: run.name ?? '',
-            path: run.path,
-            status: run.status,
-            conclusion: run.conclusion,
-            run_attempt: run.run_attempt ?? 1,
-            created_at: run.created_at,
-            updated_at: run.updated_at,
-            html_url: run.html_url,
-          });
-        }
-        if (data.workflow_runs.length < 100) break;
-      }
-      return results;
+    listCompletedRunsForWorkflow(workflowId, since, maxRuns, allowed, until) {
+      return listCompletedRuns(since, until, maxRuns, allowed, workflowId);
     },
 
-    async listCompletedRunsForRepo(
-      createdSinceIso: string,
-      maxRuns: number,
-      allowedConclusions: Set<string>,
-      excludeWorkflow: (run: WorkflowRunSummary) => boolean,
-    ): Promise<WorkflowRunSummary[]> {
-      const results: WorkflowRunSummary[] = [];
-      for (let page = 1; page <= MAX_SCAN_PAGES && results.length < maxRuns; page += 1) {
-        const { data } = await octokit.rest.actions.listWorkflowRunsForRepo({
-          owner,
-          repo,
-          status: 'completed',
-          created: `>=${createdSinceIso}`,
-          per_page: 100,
-          page,
-        });
-        for (const raw of data.workflow_runs) {
-          if (results.length >= maxRuns) break;
-          if (!raw.conclusion || !allowedConclusions.has(raw.conclusion)) continue;
-          const run: WorkflowRunSummary = {
-            id: raw.id,
-            workflow_id: raw.workflow_id,
-            name: raw.name ?? '',
-            path: raw.path,
-            status: raw.status,
-            conclusion: raw.conclusion,
-            run_attempt: raw.run_attempt ?? 1,
-            created_at: raw.created_at,
-            updated_at: raw.updated_at,
-            html_url: raw.html_url,
-          };
-          if (excludeWorkflow(run)) continue;
-          results.push(run);
-        }
-        if (data.workflow_runs.length < 100) break;
-      }
-      return results;
+    listCompletedRunsForRepo(since, maxRuns, allowed, exclude, until) {
+      return listCompletedRuns(since, until, maxRuns, allowed, undefined, exclude);
     },
 
     async listJobsForAttempt(
@@ -170,7 +177,7 @@ export function createOctokitClient(
       attemptNumber: number,
     ): Promise<WorkflowJobSummary[]> {
       const jobs = await octokit.paginate(
-        octokit.rest.actions.listJobsForWorkflowRunAttempt,
+        actions.listJobsForWorkflowRunAttempt,
         {
           owner,
           repo,
@@ -181,6 +188,7 @@ export function createOctokitClient(
       );
       return jobs.map((job) => ({
         id: job.id,
+        check_run_id: checkRunId(job.check_run_url),
         name: job.name,
         conclusion: job.conclusion,
         completed_at: job.completed_at,
@@ -207,7 +215,7 @@ export function createOctokitClient(
     },
 
     async rerunFailedJobs(runId: number): Promise<void> {
-      await octokit.rest.actions.reRunWorkflowFailedJobs({
+      await actions.reRunWorkflowFailedJobs({
         owner,
         repo,
         run_id: runId,
@@ -215,7 +223,7 @@ export function createOctokitClient(
     },
 
     async rerunJob(jobId: number): Promise<void> {
-      await octokit.rest.actions.reRunJobForWorkflowRun({
+      await actions.reRunJobForWorkflowRun({
         owner,
         repo,
         job_id: jobId,

@@ -56,32 +56,23 @@ export interface ActionResult {
 }
 
 function normalizePath(p: string): string {
-  return p.trim().replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase();
-}
-
-function pathBasename(p: string): string {
-  const normalized = normalizePath(p);
-  const idx = normalized.lastIndexOf('/');
-  return idx >= 0 ? normalized.slice(idx + 1) : normalized;
+  return p
+    .trim()
+    .replace(/\\/g, '/')
+    .replace(/^\.\//, '')
+    .toLowerCase()
+    .replace(/^[^/]+\/[^/]+\/(?=\.github\/workflows\/)/, '')
+    .replace(/(\.ya?ml)@.*$/, '$1');
 }
 
 export function extractSelfWorkflowIdentity(
   workflowName: string,
   workflowRef?: string,
 ): SelfWorkflowIdentity {
-  if (workflowRef) {
-    const marker = '/.github/workflows/';
-    const markerIdx = workflowRef.indexOf(marker);
-    if (markerIdx >= 0) {
-      const rest = workflowRef.slice(markerIdx + 1); // ".github/workflows/..."
-      const atIdx = rest.indexOf('@');
-      const extractedPath = atIdx >= 0 ? rest.slice(0, atIdx) : rest;
-      if (extractedPath.length > 0) {
-        return { name: workflowName, path: extractedPath };
-      }
-    }
-  }
-  return { name: workflowName };
+  const path = normalizePath(workflowRef ?? '');
+  return path.startsWith('.github/workflows/')
+    ? { name: workflowName, path }
+    : { name: workflowName };
 }
 
 export function isSelfWorkflow(
@@ -99,7 +90,7 @@ export function matchesWorkflowSelector(
   selectors: string[],
 ): boolean {
   const normalizedPath = normalizePath(workflow.path);
-  const baseName = pathBasename(workflow.path);
+  const baseName = normalizedPath.slice(normalizedPath.lastIndexOf('/') + 1);
   const normalizedName = workflow.name.trim().toLowerCase();
 
   return selectors.some((rawSelector) => {
@@ -158,6 +149,17 @@ function allowedConclusionsFor(config: ActionConfig): Set<string> {
   return allowed;
 }
 
+function runResultBase(run: WorkflowRunSummary) {
+  return {
+    runId: run.id,
+    workflowName: run.name,
+    workflowPath: run.path,
+    attempt: run.run_attempt,
+    internalErrorJobIds: [] as number[],
+    otherFailedJobIds: [] as number[],
+  };
+}
+
 async function evaluateRun(
   run: WorkflowRunSummary,
   config: ActionConfig,
@@ -167,14 +169,7 @@ async function evaluateRun(
   nowMs: number,
   checkSelector: boolean,
 ): Promise<RunEvaluationResult> {
-  const baseResult = {
-    runId: run.id,
-    workflowName: run.name,
-    workflowPath: run.path,
-    attempt: run.run_attempt,
-    internalErrorJobIds: [] as number[],
-    otherFailedJobIds: [] as number[],
-  };
+  const baseResult = runResultBase(run);
 
   if (isSelfWorkflow(run, context.self)) {
     return { ...baseResult, decision: 'skipped', reason: 'self-workflow' };
@@ -254,7 +249,15 @@ async function evaluateRun(
       continue;
     }
 
-    const annotations = await client.listAnnotations(job.id);
+    if (job.check_run_id == null) {
+      logger.warning(
+        `Run #${run.id} job #${job.id} has no valid check_run_url. Cannot verify its failure.`,
+      );
+      classification.otherFailedJobs.push({ job, reason: 'missing-check-run-id' });
+      continue;
+    }
+
+    const annotations = await client.listAnnotations(job.check_run_id);
     const matched = findMatchingFailureAnnotation(
       annotations,
       config.errorPatterns,
@@ -287,7 +290,7 @@ async function evaluateRun(
   }
 
   const relevantTimestamps =
-    plan.warnMixedFailure
+    plan.action === 'rerun-failed-jobs' && plan.warnMixedFailure
       ? [
           ...classification.internalErrorJobs.map((x) => x.job.completed_at),
           ...classification.otherFailedJobs.map((x) => x.job.completed_at),
@@ -321,7 +324,30 @@ async function evaluateRun(
     };
   }
 
-  if (plan.warnMixedFailure) {
+  // The failed-jobs endpoint always targets the latest attempt. Discard stale plans.
+  const latest = await client.getWorkflowRun(run.id);
+  if (
+    latest.run_attempt !== run.run_attempt ||
+    latest.status !== 'completed' ||
+    latest.conclusion !== run.conclusion
+  ) {
+    logger.warning(
+      `Run #${run.id} changed after inspection (attempt ${run.run_attempt} -> ${latest.run_attempt}, status=${latest.status}, conclusion=${latest.conclusion}). Skipping.`,
+    );
+    return {
+      ...baseResult,
+      internalErrorJobIds,
+      otherFailedJobIds,
+      decision: 'skipped',
+      reason: 'already-running-or-superseded',
+    };
+  }
+
+  if (plan.action === 'rerun-job') {
+    logger.warning(
+      `Run #${run.id} uses mixed-failure-strategy=single-job. GitHub reruns job #${plan.jobId} and its dependent jobs, including any that failed for unrelated reasons.`,
+    );
+  } else if (plan.warnMixedFailure) {
     logger.warning(
       `Run #${run.id} has mixed failures (${otherFailedJobIds.length} non-internal failed job(s)); rerunning all failed jobs due to mixed-failure-strategy=rerun-all-failed.`,
     );
@@ -338,14 +364,14 @@ async function evaluateRun(
       decision: 'would-rerun',
       reason: plan.reason,
       rerunMode: plan.action,
-      ...(plan.jobId !== undefined ? { rerunJobId: plan.jobId } : {}),
+      ...(plan.action === 'rerun-job' ? { rerunJobId: plan.jobId } : {}),
       retryStage: retryDecision.stage,
       retryNumber: retryDecision.retryNumber,
     };
   }
 
   try {
-    if (plan.action === 'rerun-job' && plan.jobId !== undefined) {
+    if (plan.action === 'rerun-job') {
       await client.rerunJob(plan.jobId);
     } else {
       await client.rerunFailedJobs(run.id);
@@ -378,7 +404,7 @@ async function evaluateRun(
     decision: 'rerun',
     reason: plan.reason,
     rerunMode: plan.action,
-    ...(plan.jobId !== undefined ? { rerunJobId: plan.jobId } : {}),
+    ...(plan.action === 'rerun-job' ? { rerunJobId: plan.jobId } : {}),
     retryStage: retryDecision.stage,
     retryNumber: retryDecision.retryNumber,
   };
@@ -465,6 +491,7 @@ export async function runAction(
       config.maxRunsPerScan,
       allowedConclusions,
       (run) => isSelfWorkflow(run, context.self),
+      nowMs,
     );
   } else {
     logger.info(
@@ -501,6 +528,7 @@ export async function runAction(
         createdSinceIso,
         config.maxRunsPerScan,
         allowedConclusions,
+        nowMs,
       );
       for (const run of wfRuns) {
         dedupedRuns.set(run.id, run);
@@ -516,7 +544,23 @@ export async function runAction(
 
   const results: RunEvaluationResult[] = [];
   for (const run of runsToEvaluate) {
-    const res = await evaluateRun(run, config, client, context, logger, nowMs, false);
+    let res: RunEvaluationResult;
+    try {
+      res = await evaluateRun(run, config, client, context, logger, nowMs, false);
+    } catch (err) {
+      // Only isolate errors specific to a missing or invalid run resource.
+      // Permission, rate limit, service and unexpected errors must surface.
+      const status = (err as { status?: unknown } | null)?.status;
+      if (status !== 404 && status !== 410 && status !== 422) throw err;
+      logger.warning(
+        `Skipping run #${run.id} after GitHub API error ${status}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      res = {
+        ...runResultBase(run),
+        decision: 'skipped',
+        reason: `run-api-error:${status}`,
+      };
+    }
     logger.info(
       `Run #${res.runId} (${res.workflowName}, attempt ${res.attempt}): ${res.decision} (${res.reason})${res.nextEligibleAt ? ` nextEligibleAt=${res.nextEligibleAt}` : ''}`,
     );

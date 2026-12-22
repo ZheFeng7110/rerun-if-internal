@@ -17,6 +17,12 @@ import {
 
 const NOW_ISO = '2026-12-22T12:30:00.000Z';
 const NOW_MS = Date.parse(NOW_ISO);
+const scanContext = {
+  eventName: 'schedule',
+  self: { name: 'Watcher', path: '.github/workflows/rerun-if-internal.yml' },
+  nowMs: NOW_MS,
+};
+const internalError = { annotation_level: 'failure', message: 'Internal server error' };
 
 function makeConfig(overrides: Partial<ActionConfig> = {}): ActionConfig {
   const base = parseConfig({
@@ -55,6 +61,7 @@ function makeRun(overrides: Partial<WorkflowRunSummary> = {}): WorkflowRunSummar
 function makeJob(overrides: Partial<WorkflowJobSummary> = {}): WorkflowJobSummary {
   return {
     id: 5001,
+    check_run_id: overrides.id ?? 5001,
     name: 'test',
     conclusion: 'failure',
     completed_at: '2026-12-22T12:10:00.000Z',
@@ -83,7 +90,7 @@ function makeMockClient(fixtures: {
   runs?: WorkflowRunSummary[];
   workflows?: WorkflowDefinition[];
   jobsByRun?: Record<number, WorkflowJobSummary[]>;
-  annotationsByJob?: Record<number, CheckRunAnnotation[]>;
+  annotationsByCheckRun?: Record<number, CheckRunAnnotation[]>;
   onRerunFailedJobs?: (runId: number) => Promise<void>;
   onRerunJob?: (jobId: number) => Promise<void>;
 }): {
@@ -131,7 +138,7 @@ function makeMockClient(fixtures: {
     },
     async listAnnotations(checkRunId) {
       annotationQueries.push(checkRunId);
-      return fixtures.annotationsByJob?.[checkRunId] ?? [];
+      return fixtures.annotationsByCheckRun?.[checkRunId] ?? [];
     },
     async rerunFailedJobs(runId) {
       if (fixtures.onRerunFailedJobs) {
@@ -171,6 +178,14 @@ describe('runner helpers', () => {
     assert.equal(matchesWorkflowSelector(wf, ['build.yml']), false);
   });
 
+  it('matches repository-qualified paths with a ref, including refs containing slashes', () => {
+    const wf = { name: 'Pipeline', path: 'acme/repo/.github/workflows/CI.yml@refs/heads/main' };
+    assert.equal(matchesWorkflowSelector(wf, ['ci.yml']), true);
+    assert.equal(matchesWorkflowSelector(wf, ['.github/workflows/ci.yml']), true);
+    assert.equal(matchesWorkflowSelector(wf, ['main']), false);
+    assert.equal(matchesWorkflowSelector(wf, ['acme/repo/.github/workflows/ci.yml@dev']), true);
+  });
+
   it('distinguishes concurrent rerun errors from real permission errors', () => {
     assert.equal(isConcurrentRerunError({ status: 409, message: 'Conflict' }), true);
     assert.equal(
@@ -205,7 +220,7 @@ describe('runAction', () => {
           makeJob({ id: 5005, name: 'sibling', conclusion: 'cancelled' }),
         ],
       },
-      annotationsByJob: {
+      annotationsByCheckRun: {
         5001: [{ annotation_level: 'failure', message: 'Internal server error. Correlation ID: aaa' }],
         5002: [{ annotation_level: 'failure', message: 'The job was not acquired by Runner of type hosted even after multiple attempts' }],
       },
@@ -246,7 +261,7 @@ describe('runAction', () => {
           }),
         ],
       },
-      annotationsByJob: {
+      annotationsByCheckRun: {
         5001: [{ annotation_level: 'failure', message: 'Internal server error' }],
       },
     });
@@ -270,20 +285,20 @@ describe('runAction', () => {
     assert.deepEqual(mock.rerunJobIds, []);
   });
 
-  it('reruns only the single internal-error job when mixed-failure-strategy=single-job', async () => {
+  it('uses the check-run ID for annotations and warns about dependents before targeting the job ID', async () => {
     const mock = makeMockClient({
       runs: [makeRun({ id: 1003, run_attempt: 1 })],
       jobsByRun: {
         1003: [
-          makeJob({ id: 5001, name: 'internal-fail' }),
+          makeJob({ id: 5001, check_run_id: 4, name: 'internal-fail' }),
           makeJob({ id: 5002, name: 'timed-out-job', conclusion: 'timed_out', runner_id: 1, runner_name: 'r1' }),
         ],
       },
-      annotationsByJob: {
-        5001: [{ annotation_level: 'failure', message: 'Internal server error' }],
+      annotationsByCheckRun: {
+        4: [internalError],
       },
     });
-    const { logger } = makeLogger();
+    const { logger, warnings } = makeLogger();
     const result = await runAction(
       makeConfig({ mixedFailureStrategy: 'single-job' }),
       mock.client,
@@ -297,10 +312,88 @@ describe('runAction', () => {
     );
 
     assert.equal(result.rerunCount, 1);
+    assert.deepEqual(mock.annotationQueries, [4]);
     assert.deepEqual(mock.rerunJobIds, [5001]);
+    assert.match(warnings[0]!, /dependent jobs.*unrelated/);
     assert.deepEqual(mock.rerunFailedRunIds, []);
     assert.equal(result.results[0]?.rerunMode, 'rerun-job');
     assert.equal(result.results[0]?.rerunJobId, 5001);
+  });
+
+  it('treats unverifiable failures as other failures without guessing a check-run ID', async () => {
+    const mock = makeMockClient({
+      runs: [makeRun()],
+      jobsByRun: { 1001: [makeJob(), makeJob({ id: 5002, check_run_id: null })] },
+      annotationsByCheckRun: { 5001: [internalError], 5002: [internalError] },
+    });
+    const { logger, warnings } = makeLogger();
+    const result = await runAction(makeConfig(), mock.client, scanContext, logger);
+    assert.deepEqual(mock.annotationQueries, [5001]);
+    assert.deepEqual(result.results[0]?.otherFailedJobIds, [5002]);
+    assert.equal(result.results[0]?.reason, 'mixed-failure-skipped');
+    assert.match(warnings[0]!, /check_run_url/);
+    assert.deepEqual(mock.rerunFailedRunIds, []);
+  });
+
+  for (const changed of [{ run_attempt: 2 }, { status: 'in_progress' }, { conclusion: 'success' }]) {
+    it(`discards a stale rerun plan after inspecting jobs when ${JSON.stringify(changed)}`, async () => {
+      const mock = makeMockClient({
+        runs: [makeRun()],
+        jobsByRun: { 1001: [makeJob()] },
+        annotationsByCheckRun: { 5001: [internalError] },
+      });
+      mock.client.getWorkflowRun = async () => {
+        assert.deepEqual(mock.annotationQueries, [5001]);
+        return makeRun(changed);
+      };
+      const result = await runAction(makeConfig(), mock.client, scanContext, makeLogger().logger);
+      assert.equal(result.results[0]?.reason, 'already-running-or-superseded');
+      assert.equal(result.results[0]?.attempt, 1);
+      assert.deepEqual(mock.rerunFailedRunIds, []);
+      assert.deepEqual(mock.rerunJobIds, []);
+    });
+  }
+
+  it('records a deleted run and keeps results from before and after the 404', async () => {
+    const mock = makeMockClient({
+      runs: [1, 2, 3].map((id) => makeRun({ id })),
+      annotationsByCheckRun: { 5001: [internalError] },
+    });
+    mock.client.listJobsForAttempt = async (id) => {
+      if (id === 2) throw Object.assign(new Error('Not Found'), { status: 404 });
+      return [makeJob()];
+    };
+    const { logger, warnings } = makeLogger();
+    const result = await runAction(makeConfig({ allWorkflows: true }), mock.client, scanContext, logger);
+    assert.deepEqual(mock.rerunFailedRunIds, [1, 3]);
+    assert.equal(result.rerunCount, 2);
+    assert.equal(result.skippedCount, 1);
+    assert.equal(result.results[1]?.runId, 2);
+    assert.equal(result.results[1]?.reason, 'run-api-error:404');
+    assert.match(warnings[0]!, /#2.*404/);
+  });
+
+  it('propagates permission, rate limit, service and unexpected errors during a scan', async () => {
+    for (const status of [401, 403, 429, 503, undefined]) {
+      const mock = makeMockClient({ runs: [makeRun()], jobsByRun: { 1001: [makeJob()] } });
+      const error = Object.assign(new Error('API error'), { status });
+      mock.client.listAnnotations = async () => { throw error; };
+      await assert.rejects(
+        runAction(makeConfig(), mock.client, scanContext, makeLogger().logger),
+        error,
+      );
+    }
+  });
+
+  it('keeps API failures visible in explicit single-run mode', async () => {
+    const mock = makeMockClient({ runs: [makeRun()] });
+    mock.client.listJobsForAttempt = async () => {
+      throw Object.assign(new Error('Not Found'), { status: 404 });
+    };
+    await assert.rejects(
+      runAction(makeConfig({ runId: 1001 }), mock.client, scanContext, makeLogger().logger),
+      /Not Found/,
+    );
   });
 
   it('requires workflows list in scan mode unless all-workflows is true', async () => {
@@ -330,7 +423,7 @@ describe('runAction', () => {
           id: 9001,
           workflow_id: 99,
           name: 'Watcher',
-          path: '.github/workflows/rerun-if-internal.yml',
+          path: 'acme/repo/.github/workflows/rerun-if-internal.yml@main',
         }),
         // Attempt 4 completed 20m ago -> eligible for delayed retry #4.
         makeRun({
@@ -361,7 +454,7 @@ describe('runAction', () => {
         2001: [makeJob({ id: 6001, completed_at: '2026-12-22T12:10:00.000Z' })],
         2002: [makeJob({ id: 6002, completed_at: '2026-12-22T12:25:00.000Z' })],
       },
-      annotationsByJob: {
+      annotationsByCheckRun: {
         6001: [{ annotation_level: 'failure', message: 'Internal server error' }],
         6002: [{ annotation_level: 'failure', message: 'Internal server error' }],
       },
@@ -396,7 +489,7 @@ describe('runAction', () => {
     const dryMock = makeMockClient({
       runs: [makeRun({ id: 3001 })],
       jobsByRun: { 3001: [makeJob({ id: 7001 })] },
-      annotationsByJob: {
+      annotationsByCheckRun: {
         7001: [{ annotation_level: 'failure', message: 'Internal server error' }],
       },
     });
@@ -420,7 +513,7 @@ describe('runAction', () => {
     const raceMock = makeMockClient({
       runs: [makeRun({ id: 3002 })],
       jobsByRun: { 3002: [makeJob({ id: 7002 })] },
-      annotationsByJob: {
+      annotationsByCheckRun: {
         7002: [{ annotation_level: 'failure', message: 'Internal server error' }],
       },
       onRerunFailedJobs: async () => {
@@ -453,7 +546,7 @@ describe('runAction', () => {
         4001: [],
         4002: [makeJob({ id: 8002 })],
       },
-      annotationsByJob: {
+      annotationsByCheckRun: {
         8002: [{ annotation_level: 'failure', message: 'Internal server error' }],
       },
     });
