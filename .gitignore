@@ -6,11 +6,15 @@ __pycache__/
 # C extensions
 *.so
 
+# Node.js / pnpm
+node_modules/
+*.tsbuildinfo
+.test-dist/
+
 # Distribution / packaging
 .Python
 build/
 develop-eggs/
-dist/
 downloads/
 eggs/
 .eggs/

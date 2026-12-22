@@ -1,0 +1,77 @@
+name: 'Rerun if Internal Server Error'
+description: 'Automatically rerun GitHub Actions jobs that failed due to GitHub-side Internal server error (runner queue timeout / no runner assigned), without rerunning jobs that failed for other reasons.'
+author: 'rerun-if-internal'
+
+inputs:
+  token:
+    description: 'GitHub token with actions:write and checks:read permissions.'
+    required: false
+    default: ${{ github.token }}
+  workflows:
+    description: 'Comma- or newline-separated target workflow file names, paths, or display names (e.g. ci.yml, .github/workflows/ci.yml, CI). Required in schedule/scan mode unless all-workflows is true.'
+    required: false
+    default: ''
+  all-workflows:
+    description: 'Set to true to scan all workflows in the repository (automatically excluding the current watcher workflow) without listing them in workflows.'
+    required: false
+    default: 'false'
+  run-id:
+    description: 'Specific workflow run ID to inspect. Defaults to github.event.workflow_run.id when triggered by workflow_run.'
+    required: false
+    default: ''
+  immediate-retries:
+    description: 'Number of retries to trigger immediately with no wait after the initial failure.'
+    required: false
+    default: '3'
+  delayed-retries:
+    description: 'Number of additional retries to trigger after immediate retries are exhausted, spaced by retry-interval.'
+    required: false
+    default: '5'
+  retry-interval:
+    description: 'Minimum wait interval between delayed retries (supports s, m, h, d, or plain seconds).'
+    required: false
+    default: '15m'
+  mixed-failure-strategy:
+    description: 'How to handle an attempt with both internal-error jobs and other-cause failed jobs: skip (default), single-job, or rerun-all-failed.'
+    required: false
+    default: 'skip'
+  error-patterns:
+    description: 'Newline-separated case-insensitive regular expressions matched against failure check-run annotations.'
+    required: false
+    default: |-
+      Internal server error\.?
+      The job was not acquired by Runner .* even after multiple attempts
+  include-startup-failure:
+    description: 'Whether to inspect workflow runs whose conclusion is startup_failure (only reruns if verifiable internal-error jobs exist).'
+    required: false
+    default: 'false'
+  lookback-window:
+    description: 'In scan mode, only inspect workflow runs created within this window (supports s, m, h, d, or plain seconds).'
+    required: false
+    default: '24h'
+  max-runs-per-scan:
+    description: 'Maximum number of matching failed workflow runs to inspect per scan execution.'
+    required: false
+    default: '100'
+  dry-run:
+    description: 'When true, evaluate and log decisions without triggering any reruns.'
+    required: false
+    default: 'false'
+
+outputs:
+  mode:
+    description: 'Execution mode: single-run or scan.'
+  evaluated-count:
+    description: 'Number of candidate workflow runs evaluated.'
+  rerun-count:
+    description: 'Number of workflow runs for which a rerun was triggered (0 in dry-run mode).'
+  would-rerun-count:
+    description: 'Number of workflow runs that qualified for rerun.'
+  skipped-count:
+    description: 'Number of evaluated workflow runs skipped.'
+  results:
+    description: 'JSON array describing the evaluation outcome for each workflow run.'
+
+runs:
+  using: 'node24'
+  main: 'dist/index.js'

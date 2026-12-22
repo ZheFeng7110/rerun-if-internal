@@ -1,0 +1,26 @@
+{
+  "name": "rerun-if-internal",
+  "version": "1.0.0",
+  "private": true,
+  "description": "GitHub Action to automatically rerun jobs that failed due to GitHub-side Internal server error (runner queue timeout / no runner assigned).",
+  "license": "MIT",
+  "packageManager": "pnpm@12.21.0",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "esbuild src/index.ts --bundle --platform=node --target=node24 --format=cjs --outfile=dist/index.js",
+    "test": "esbuild tests/*.test.ts --bundle --platform=node --target=node24 --format=cjs --outdir=.test-dist && node --test .test-dist/*.test.js",
+    "verify": "pnpm typecheck && pnpm test && pnpm build"
+  },
+  "dependencies": {
+    "@actions/core": "^3.0.1",
+    "@actions/github": "^9.1.1"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.5",
+    "esbuild": "^0.28.2",
+    "typescript": "^7.1.2"
+  }
+}
