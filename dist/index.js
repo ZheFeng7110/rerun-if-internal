@@ -25498,23 +25498,46 @@ async function runAction(config, client, context3, logger) {
 // src/summary.ts
 var SUMMARY_HEADING = "Rerun if Internal Server Error";
 var SUMMARY_ENV_VAR2 = "GITHUB_STEP_SUMMARY";
-function formatStepSummary(statusLines) {
-  if (statusLines.length === 0) return "";
-  const body = statusLines.map((line) => line.replace(/\r\n?/g, "\n")).join("\n");
-  let maxBackticks = 0;
-  for (const match of body.matchAll(/`+/g)) {
-    if (match[0].length > maxBackticks) {
-      maxBackticks = match[0].length;
-    }
-  }
-  const fence = "`".repeat(Math.max(3, maxBackticks + 1));
+var MAX_SUMMARY_BYTES = 1024 * 1024;
+function renderSummary(body, fence, omitted) {
   return `### ${SUMMARY_HEADING}
 
 ${fence}text
-${body}
-${fence}
+${body}${fence}
+
+${omissionNotice(omitted)}`;
+}
+function omissionNotice(count) {
+  if (count === 0) return "";
+  return `*Summary truncated to 1 MiB. ${count} status ${count === 1 ? "line" : "lines"} omitted. See the step log for details.*
 
 `;
+}
+function formatStepSummary(statusLines) {
+  if (statusLines.length === 0) return "";
+  const lines = [];
+  let bytes = Buffer.byteLength(renderSummary("", "", 0));
+  let fenceLength = 3;
+  let kept = 0;
+  let keptFenceLength = fenceLength;
+  for (const raw of statusLines) {
+    const line = raw.replace(/\r\n?/g, "\n") + "\n";
+    bytes += Buffer.byteLength(line);
+    if (bytes > MAX_SUMMARY_BYTES) break;
+    for (const match of line.matchAll(/`+/g)) {
+      fenceLength = Math.max(fenceLength, match[0].length + 1);
+    }
+    const total = bytes + 2 * fenceLength;
+    if (total > MAX_SUMMARY_BYTES) break;
+    lines.push(line);
+    const omitted = statusLines.length - lines.length;
+    if (total + Buffer.byteLength(omissionNotice(omitted)) <= MAX_SUMMARY_BYTES) {
+      kept = lines.length;
+      keptFenceLength = fenceLength;
+    }
+  }
+  lines.length = kept;
+  return renderSummary(lines.join(""), "`".repeat(keptFenceLength), statusLines.length - kept);
 }
 async function writeStepSummary(statusLines, options) {
   if (statusLines.length === 0) return false;

@@ -9,6 +9,8 @@ import {
   writeStepSummary,
 } from '../src/summary.js';
 
+const ONE_MIB = 1024 * 1024;
+
 describe('summary', () => {
   it('returns an empty string when there are no status lines', () => {
     assert.equal(formatStepSummary([]), '');
@@ -47,6 +49,41 @@ describe('summary', () => {
         '',
       ].join('\n'),
     );
+  });
+
+  it('keeps a summary that fits exactly, including a short final line', () => {
+    const overhead = Buffer.byteLength(formatStepSummary(['', 'end']));
+    const first = 'x'.repeat(ONE_MIB - overhead);
+    const markdown = formatStepSummary([first, 'end']);
+    assert.equal(Buffer.byteLength(markdown), ONE_MIB);
+    assert.ok(markdown.endsWith('x\nend\n```\n\n'));
+
+    // One extra byte forces both lines out to make room for the notice.
+    const truncated = formatStepSummary([first, 'end!']);
+    assert.ok(Buffer.byteLength(truncated) <= ONE_MIB);
+    assert.ok(truncated.includes('```text\n```\n\n*Summary truncated'));
+    assert.match(truncated, /2 status lines omitted/);
+  });
+
+  it('truncates a large scan at a complete UTF-8 status line and reports the omitted count', () => {
+    const lines = Array.from({ length: 15_000 }, (_, i) =>
+      `Run #${i} (构建和集成测试 \`\`\`main\`\`\`, attempt 1): skipped (expired)`,
+    );
+    const markdown = formatStepSummary(lines);
+    assert.ok(Buffer.byteLength(markdown) <= ONE_MIB);
+    const match = markdown.match(/(\d+) status lines omitted/);
+    assert.ok(match);
+    const kept = lines.length - Number(match[1]);
+    assert.ok(kept > 0 && kept < lines.length);
+    const body = lines.slice(0, kept).join('\n');
+    assert.ok(markdown.includes('````text\n' + body + '\n````\n\n*Summary truncated'));
+  });
+
+  it('counts both fences and ignores backticks from an omitted line', () => {
+    const markdown = formatStepSummary(['Mode: scan', '`'.repeat(ONE_MIB / 2)]);
+    assert.ok(markdown.startsWith(formatStepSummary(['Mode: scan'])));
+    assert.match(markdown, /1 status line omitted/);
+    assert.ok(Buffer.byteLength(markdown) <= ONE_MIB);
   });
 
   it('skips writing when statusLines is empty or GITHUB_STEP_SUMMARY is unset/blank', async () => {
