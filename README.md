@@ -52,7 +52,7 @@ jobs:
       github.event_name != 'workflow_run' ||
       github.event.workflow_run.conclusion == 'failure'
     steps:
-      - uses: <owner>/rerun-if-internal@v1
+      - uses: ZheFeng7110/rerun-if-internal@v1
         with:
           token: ${{ github.token }}
           # In schedule mode, only workflows listed here are scanned (filenames, paths, or display names)
@@ -91,7 +91,7 @@ jobs:
   scan-and-rerun:
     runs-on: ubuntu-slim
     steps:
-      - uses: <owner>/rerun-if-internal@v1
+      - uses: ZheFeng7110/rerun-if-internal@v1
         with:
           token: ${{ github.token }}
           all-workflows: true
