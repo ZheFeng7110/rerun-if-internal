@@ -250,6 +250,10 @@ async function evaluateRun(
     }
 
     if (job.check_run_id == null) {
+      if (job.conclusion === 'cancelled') {
+        classification.ignoredJobs.push(job);
+        continue;
+      }
       logger.warning(
         `Run #${run.id} job #${job.id} has no valid check_run_url. Cannot verify its failure.`,
       );
@@ -267,6 +271,8 @@ async function evaluateRun(
       logger.debug(
         `Run #${run.id} job "${job.name}" (${job.id}) matched internal error: ${matched}`,
       );
+    } else if (job.conclusion === 'cancelled') {
+      classification.ignoredJobs.push(job);
     } else {
       classification.otherFailedJobs.push({
         job,
@@ -343,11 +349,11 @@ async function evaluateRun(
     };
   }
 
-  if (plan.action === 'rerun-job') {
+  if (plan.action === 'rerun-job' && otherFailedJobIds.length > 0) {
     logger.warning(
       `Run #${run.id} uses mixed-failure-strategy=single-job. GitHub reruns job #${plan.jobId} and its dependent jobs, including any that failed for unrelated reasons.`,
     );
-  } else if (plan.warnMixedFailure) {
+  } else if (plan.action === 'rerun-failed-jobs' && plan.warnMixedFailure) {
     logger.warning(
       `Run #${run.id} has mixed failures (${otherFailedJobIds.length} non-internal failed job(s)); rerunning all failed jobs due to mixed-failure-strategy=rerun-all-failed.`,
     );

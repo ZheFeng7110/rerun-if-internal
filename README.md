@@ -8,7 +8,7 @@ Automatically rerun GitHub Actions jobs that fail due to platform-side **`Intern
 
 ## Features
 
-- **Precise platform-error detection**: Only triggers a rerun for jobs where `conclusion: failure`, `steps` is empty, no runner was assigned (`runner_id` is empty/`0` and `runner_name` is empty), and a failure-level check-run annotation matches the configured error patterns.
+- **Precise platform-error detection**: Only triggers a rerun for jobs where the conclusion is `failure` or `cancelled`, `steps` is empty, no runner was assigned (`runner_id` is empty/`0` and `runner_name` is empty), and a failure-level check-run annotation matches the configured error patterns. Other cancellations are ignored. If a cancelled job is the only platform error and no other jobs failed, the action targets that job by ID. GitHub also reruns its dependents.
 - **Avoids rerunning unrelated failures**: Defaults to `mixed-failure-strategy: skip`, which skips the run if the same attempt contains failed jobs caused by non-platform errors. Opting into `single-job` allows GitHub to rerun dependent jobs too. `rerun-all-failed` retries all failed jobs.
 - **Configurable retry count and interval (stateless)**: Defaults to **3 immediate retries with no delay** (`attempt 2..4`), followed by **1 retry every 15 minutes for up to 5 more failures** (`attempt 5..9`, up to 8 retries total). Calculated directly from `run_attempt` and the previous failed job's `completed_at`—no external storage or `sleep` burning runner minutes.
 - **Two scoping modes**:

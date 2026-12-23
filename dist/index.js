@@ -24941,7 +24941,7 @@ function createOctokitClient(token, owner, repo, options) {
 
 // src/classifier.ts
 function isCandidateForInternalErrorCheck(job) {
-  if (job.conclusion !== "failure") {
+  if (job.conclusion !== "failure" && job.conclusion !== "cancelled") {
     return { candidate: false, reason: `conclusion:${job.conclusion ?? "none"}` };
   }
   if (Array.isArray(job.steps) && job.steps.length > 0) {
@@ -24973,6 +24973,10 @@ function decideRerunPlan(classification, strategy) {
     };
   }
   if (classification.otherFailedJobs.length === 0) {
+    const [only] = classification.internalErrorJobs;
+    if (classification.internalErrorJobs.length === 1 && only?.job.conclusion === "cancelled") {
+      return { action: "rerun-job", jobId: only.job.id, reason: "cancelled-internal-error-job" };
+    }
     return {
       action: "rerun-failed-jobs",
       reason: "all-failed-jobs-are-internal-errors"
@@ -25216,6 +25220,10 @@ async function evaluateRun(run, config, client, context3, logger, nowMs, checkSe
       continue;
     }
     if (job.check_run_id == null) {
+      if (job.conclusion === "cancelled") {
+        classification.ignoredJobs.push(job);
+        continue;
+      }
       logger.warning(
         `Run #${run.id} job #${job.id} has no valid check_run_url. Cannot verify its failure.`
       );
@@ -25232,6 +25240,8 @@ async function evaluateRun(run, config, client, context3, logger, nowMs, checkSe
       logger.debug(
         `Run #${run.id} job "${job.name}" (${job.id}) matched internal error: ${matched}`
       );
+    } else if (job.conclusion === "cancelled") {
+      classification.ignoredJobs.push(job);
     } else {
       classification.otherFailedJobs.push({
         job,
@@ -25291,11 +25301,11 @@ async function evaluateRun(run, config, client, context3, logger, nowMs, checkSe
       reason: "already-running-or-superseded"
     };
   }
-  if (plan.action === "rerun-job") {
+  if (plan.action === "rerun-job" && otherFailedJobIds.length > 0) {
     logger.warning(
       `Run #${run.id} uses mixed-failure-strategy=single-job. GitHub reruns job #${plan.jobId} and its dependent jobs, including any that failed for unrelated reasons.`
     );
-  } else if (plan.warnMixedFailure) {
+  } else if (plan.action === "rerun-failed-jobs" && plan.warnMixedFailure) {
     logger.warning(
       `Run #${run.id} has mixed failures (${otherFailedJobIds.length} non-internal failed job(s)); rerunning all failed jobs due to mixed-failure-strategy=rerun-all-failed.`
     );

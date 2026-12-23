@@ -31,6 +31,15 @@ describe('classifier', () => {
     );
   });
 
+  it('checks cancelled jobs only if no runner or steps were assigned', () => {
+    const cancelled = makeJob({ conclusion: 'cancelled', runner_name: '' });
+    assert.equal(isCandidateForInternalErrorCheck(cancelled).candidate, true);
+    assert.equal(
+      isCandidateForInternalErrorCheck({ ...cancelled, steps: [{ name: 'Set up job' }] }).candidate,
+      false,
+    );
+  });
+
   it('rejects jobs that already ran steps or got a runner', () => {
     assert.equal(
       isCandidateForInternalErrorCheck(
@@ -47,7 +56,7 @@ describe('classifier', () => {
       false,
     );
     assert.equal(
-      isCandidateForInternalErrorCheck(makeJob({ conclusion: 'cancelled' })).candidate,
+      isCandidateForInternalErrorCheck(makeJob({ conclusion: 'cancelled', runner_id: 123 })).candidate,
       false,
     );
     assert.equal(

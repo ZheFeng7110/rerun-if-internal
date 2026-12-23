@@ -41,7 +41,7 @@ export interface CandidateCheckResult {
 export function isCandidateForInternalErrorCheck(
   job: WorkflowJobSummary,
 ): CandidateCheckResult {
-  if (job.conclusion !== 'failure') {
+  if (job.conclusion !== 'failure' && job.conclusion !== 'cancelled') {
     return { candidate: false, reason: `conclusion:${job.conclusion ?? 'none'}` };
   }
   if (Array.isArray(job.steps) && job.steps.length > 0) {
@@ -83,6 +83,11 @@ export function decideRerunPlan(
   }
 
   if (classification.otherFailedJobs.length === 0) {
+    // Target a lone cancelled job explicitly instead of relying on the failed-jobs filter.
+    const [only] = classification.internalErrorJobs;
+    if (classification.internalErrorJobs.length === 1 && only?.job.conclusion === 'cancelled') {
+      return { action: 'rerun-job', jobId: only.job.id, reason: 'cancelled-internal-error-job' };
+    }
     return {
       action: 'rerun-failed-jobs',
       reason: 'all-failed-jobs-are-internal-errors',

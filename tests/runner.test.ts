@@ -246,6 +246,82 @@ describe('runAction', () => {
     assert.equal(result.results[0]?.retryNumber, 1);
   });
 
+  it('targets the cancelled macOS job when a hosted runner never acquired it', async () => {
+    const mock = makeMockClient({
+      runs: [makeRun()],
+      jobsByRun: {
+        1001: [
+          makeJob({ name: 'macos-latest', conclusion: 'cancelled', runner_name: '' }),
+          makeJob({ id: 5002, conclusion: 'success' }),
+          makeJob({ id: 5003, conclusion: 'success' }),
+        ],
+      },
+      annotationsByCheckRun: {
+        5001: [
+          { annotation_level: 'notice', message: 'Longer queue times' },
+          { annotation_level: 'failure', message: 'The job was not acquired by Runner of type hosted even after multiple attempts' },
+        ],
+      },
+    });
+    const result = await runAction(
+      makeConfig(),
+      mock.client,
+      { ...scanContext, eventName: 'workflow_run', workflowRunId: 1001 },
+      makeLogger().logger,
+    );
+
+    assert.deepEqual(mock.annotationQueries, [5001]);
+    assert.deepEqual(result.results[0]?.internalErrorJobIds, [5001]);
+    assert.deepEqual(mock.rerunJobIds, [5001]);
+    assert.deepEqual(mock.rerunFailedRunIds, []);
+  });
+
+  it('ignores cancellations without a matching failure annotation', async () => {
+    const cancelled = makeJob({ conclusion: 'cancelled' });
+    const mock = makeMockClient({
+      runs: [makeRun()],
+      jobsByRun: {
+        1001: [
+          cancelled,
+          { ...cancelled, id: 5002, check_run_id: 5002 },
+          { ...cancelled, id: 5003, check_run_id: null },
+          { ...cancelled, id: 5004, check_run_id: 5004, runner_id: 42 },
+          { ...cancelled, id: 5005, check_run_id: 5005, steps: [{ name: 'Set up job' }] },
+        ],
+      },
+      annotationsByCheckRun: {
+        5002: [
+          { annotation_level: 'notice', message: 'Internal server error' },
+          { annotation_level: 'failure', message: 'Cancelled by user' },
+        ],
+      },
+    });
+    const result = await runAction(makeConfig(), mock.client, scanContext, makeLogger().logger);
+
+    assert.deepEqual(mock.annotationQueries, [5001, 5002]);
+    assert.deepEqual(result.results[0]?.otherFailedJobIds, []);
+    assert.equal(result.results[0]?.reason, 'no-internal-error-jobs');
+    assert.equal(result.rerunCount, 0);
+  });
+
+  it('respects the mixed failure policy for a cancelled platform job', async () => {
+    const mock = makeMockClient({
+      runs: [makeRun()],
+      jobsByRun: {
+        1001: [makeJob({ conclusion: 'cancelled' }), makeJob({ id: 5002, runner_id: 42 })],
+      },
+      annotationsByCheckRun: { 5001: [internalError] },
+    });
+    const { logger } = makeLogger();
+    const result = await runAction(makeConfig(), mock.client, scanContext, logger);
+    assert.equal(result.results[0]?.reason, 'mixed-failure-skipped');
+    assert.deepEqual(mock.rerunJobIds, []);
+
+    await runAction(makeConfig({ mixedFailureStrategy: 'single-job' }), mock.client, scanContext, logger);
+    assert.deepEqual(mock.rerunJobIds, [5001]);
+    assert.deepEqual(mock.rerunFailedRunIds, []);
+  });
+
   it('skips mixed failures by default and avoids querying annotations for started jobs', async () => {
     const mock = makeMockClient({
       runs: [makeRun({ id: 1002, run_attempt: 1 })],

@@ -8,7 +8,7 @@
 
 ## 特性
 
-- **精准识别平台错误**：仅对 `conclusion: failure`、`steps` 为空、未分配 runner（`runner_id` 为空/0 且 `runner_name` 为空），且失败级别 check-run annotation 命中匹配规则的 job 触发重跑。
+- **精准识别平台错误**：仅对结论为 `failure` 或 `cancelled`、`steps` 为空、未分配 runner（`runner_id` 为空/0 且 `runner_name` 为空），且失败级别 check-run annotation 命中匹配规则的 job 触发重跑。其他取消的 job 会被忽略。若唯一命中平台错误的 job 为 `cancelled` 且没有其他失败，Action 会按该 job 的 ID 请求重跑，GitHub 也会重跑依赖它的 job。
 - **默认跳过混合失败**。当同一 attempt 中有其他原因导致的失败时，默认策略 `mixed-failure-strategy: skip` 会跳过该次运行。显式选择 `single-job` 会允许 GitHub 连带重跑下游任务，`rerun-all-failed` 会重跑所有失败任务。
 - **可调重试次数与间隔（无状态）**：默认**无等待立即重试 3 次**（`attempt 2..4`），之后**每 15 分钟重试 1 次直到再失败 5 次**（`attempt 5..9`，总计最多重试 8 次）。直接基于 `run_attempt` 与上一轮失败 job 的 `completed_at` 计算，无需外部存储或 `sleep` 占满 runner 分钟数。
 - **两种范围控制方式**：
