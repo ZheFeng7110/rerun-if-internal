@@ -644,4 +644,36 @@ describe('runAction', () => {
     assert.equal(warnings.length, 1);
     assert.deepEqual(mock.rerunFailedRunIds, []);
   });
+
+  it('logs single-run mode and evaluation lines including nextEligibleAt when waiting', async () => {
+    const mock = makeMockClient({
+      runs: [
+        makeRun({
+          id: 51277167121,
+          name: 'Build and Tests',
+          run_attempt: 4,
+          updated_at: '2026-12-22T12:25:00.000Z',
+        }),
+      ],
+      jobsByRun: {
+        51277167121: [makeJob({ id: 9001, completed_at: '2026-12-22T12:25:00.000Z' })],
+      },
+      annotationsByCheckRun: {
+        9001: [internalError],
+      },
+    });
+    const { logger, infos } = makeLogger();
+    const res = await runAction(
+      makeConfig({ runId: 51277167121 }),
+      mock.client,
+      { ...scanContext, eventName: 'workflow_dispatch' },
+      logger,
+    );
+
+    assert.equal(res.results[0]?.reason, 'waiting-for-interval');
+    assert.deepEqual(infos, [
+      'Mode: single-run (run #51277167121)',
+      'Run #51277167121 (Build and Tests, attempt 4): skipped (waiting-for-interval) nextEligibleAt=2026-12-22T12:40:00.000Z',
+    ]);
+  });
 });

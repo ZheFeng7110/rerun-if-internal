@@ -132,6 +132,8 @@ jobs:
 | `skipped-count` | Number of skipped runs |
 | `results` | JSON array containing each run's decision, failed job IDs, retry phase, and `nextEligibleAt` |
 
+The action also writes its execution status lines (mode, candidate count, triggered/dry-run messages, and per-run decisions) to the workflow run's job summary (`GITHUB_STEP_SUMMARY`).
+
 During scans, an individual run that returns HTTP 404, 410 or 422 during evaluation is recorded as `skipped` with a reason such as `run-api-error:404`. The scan continues. Authentication, permission and rate limit errors still fail the action. A missing or invalid `check_run_url` leaves a candidate job unverified and counts it among other failures.
 
 ## Known limitations

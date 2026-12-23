@@ -2,7 +2,12 @@ import * as core from '@actions/core';
 import * as github from '@actions/github';
 import { parseConfig } from './config.js';
 import { createOctokitClient } from './github-client.js';
-import { extractSelfWorkflowIdentity, runAction } from './runner.js';
+import {
+  extractSelfWorkflowIdentity,
+  runAction,
+  type ActionResult,
+} from './runner.js';
+import { writeStepSummary } from './summary.js';
 
 async function main(): Promise<void> {
   const config = parseConfig({
@@ -28,26 +33,35 @@ async function main(): Promise<void> {
     | { id?: number }
     | undefined;
 
-  const result = await runAction(
-    config,
-    client,
-    {
-      eventName: github.context.eventName,
-      workflowRunId:
-        typeof workflowRunPayload?.id === 'number'
-          ? workflowRunPayload.id
-          : undefined,
-      self: extractSelfWorkflowIdentity(
-        github.context.workflow,
-        process.env.GITHUB_WORKFLOW_REF,
-      ),
-    },
-    {
-      info: (msg) => core.info(msg),
-      warning: (msg) => core.warning(msg),
-      debug: (msg) => core.debug(msg),
-    },
-  );
+  const statusLines: string[] = [];
+  let result: ActionResult;
+  try {
+    result = await runAction(
+      config,
+      client,
+      {
+        eventName: github.context.eventName,
+        workflowRunId:
+          typeof workflowRunPayload?.id === 'number'
+            ? workflowRunPayload.id
+            : undefined,
+        self: extractSelfWorkflowIdentity(
+          github.context.workflow,
+          process.env.GITHUB_WORKFLOW_REF,
+        ),
+      },
+      {
+        info: (msg) => {
+          statusLines.push(msg);
+          core.info(msg);
+        },
+        warning: (msg) => core.warning(msg),
+        debug: (msg) => core.debug(msg),
+      },
+    );
+  } finally {
+    await writeStepSummary(statusLines);
+  }
 
   core.setOutput('mode', result.mode);
   core.setOutput('evaluated-count', String(result.evaluatedCount));

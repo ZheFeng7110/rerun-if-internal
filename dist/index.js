@@ -20402,6 +20402,7 @@ var Summary = class {
   }
 };
 var _summary = new Summary();
+var summary = _summary;
 
 // node_modules/.pnpm/@actions+core@3.0.1/node_modules/@actions/core/lib/platform.js
 var import_os2 = __toESM(require("os"), 1);
@@ -25386,6 +25387,9 @@ function summarize(mode, results) {
     results
   };
 }
+function formatRunEvaluationLog(result) {
+  return `Run #${result.runId} (${result.workflowName}, attempt ${result.attempt}): ${result.decision} (${result.reason})${result.nextEligibleAt ? ` nextEligibleAt=${result.nextEligibleAt}` : ""}`;
+}
 async function runAction(config, client, context3, logger) {
   const nowMs = context3.nowMs ?? Date.now();
   const targetRunId = config.runId ?? (context3.eventName === "workflow_run" ? context3.workflowRunId : void 0);
@@ -25402,9 +25406,7 @@ async function runAction(config, client, context3, logger) {
       nowMs,
       shouldCheckSelector
     );
-    logger.info(
-      `Run #${result.runId} (${result.workflowName}, attempt ${result.attempt}): ${result.decision} (${result.reason})`
-    );
+    logger.info(formatRunEvaluationLog(result));
     return summarize("single-run", [result]);
   }
   if (!config.allWorkflows && config.workflows.length === 0) {
@@ -25487,12 +25489,55 @@ async function runAction(config, client, context3, logger) {
         reason: `run-api-error:${status}`
       };
     }
-    logger.info(
-      `Run #${res.runId} (${res.workflowName}, attempt ${res.attempt}): ${res.decision} (${res.reason})${res.nextEligibleAt ? ` nextEligibleAt=${res.nextEligibleAt}` : ""}`
-    );
+    logger.info(formatRunEvaluationLog(res));
     results.push(res);
   }
   return summarize("scan", results);
+}
+
+// src/summary.ts
+var SUMMARY_HEADING = "Rerun if Internal Server Error";
+var SUMMARY_ENV_VAR2 = "GITHUB_STEP_SUMMARY";
+function formatStepSummary(statusLines) {
+  if (statusLines.length === 0) return "";
+  const body = statusLines.map((line) => line.replace(/\r\n?/g, "\n")).join("\n");
+  let maxBackticks = 0;
+  for (const match of body.matchAll(/`+/g)) {
+    if (match[0].length > maxBackticks) {
+      maxBackticks = match[0].length;
+    }
+  }
+  const fence = "`".repeat(Math.max(3, maxBackticks + 1));
+  return `### ${SUMMARY_HEADING}
+
+${fence}text
+${body}
+${fence}
+
+`;
+}
+async function writeStepSummary(statusLines, options) {
+  if (statusLines.length === 0) return false;
+  const env = options?.env ?? process.env;
+  if (!env[SUMMARY_ENV_VAR2]?.trim()) return false;
+  const markdown = formatStepSummary(statusLines);
+  const usingDefaultWriter = !options?.write;
+  try {
+    if (options?.write) {
+      await options.write(markdown);
+    } else {
+      await summary.emptyBuffer().addRaw(markdown).write();
+    }
+    return true;
+  } catch (err) {
+    if (usingDefaultWriter) {
+      summary.emptyBuffer();
+    }
+    const message = err instanceof Error ? err.message : String(err);
+    const warn = options?.warning ?? warning;
+    warn(`Failed to write job summary: ${message}`);
+    return false;
+  }
 }
 
 // src/index.ts
@@ -25515,23 +25560,32 @@ async function main() {
   const { owner, repo } = context2.repo;
   const client = createOctokitClient(config.token, owner, repo);
   const workflowRunPayload = context2.payload.workflow_run;
-  const result = await runAction(
-    config,
-    client,
-    {
-      eventName: context2.eventName,
-      workflowRunId: typeof workflowRunPayload?.id === "number" ? workflowRunPayload.id : void 0,
-      self: extractSelfWorkflowIdentity(
-        context2.workflow,
-        process.env.GITHUB_WORKFLOW_REF
-      )
-    },
-    {
-      info: (msg) => info(msg),
-      warning: (msg) => warning(msg),
-      debug: (msg) => debug(msg)
-    }
-  );
+  const statusLines = [];
+  let result;
+  try {
+    result = await runAction(
+      config,
+      client,
+      {
+        eventName: context2.eventName,
+        workflowRunId: typeof workflowRunPayload?.id === "number" ? workflowRunPayload.id : void 0,
+        self: extractSelfWorkflowIdentity(
+          context2.workflow,
+          process.env.GITHUB_WORKFLOW_REF
+        )
+      },
+      {
+        info: (msg) => {
+          statusLines.push(msg);
+          info(msg);
+        },
+        warning: (msg) => warning(msg),
+        debug: (msg) => debug(msg)
+      }
+    );
+  } finally {
+    await writeStepSummary(statusLines);
+  }
   setOutput("mode", result.mode);
   setOutput("evaluated-count", String(result.evaluatedCount));
   setOutput("rerun-count", String(result.rerunCount));

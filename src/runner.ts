@@ -443,6 +443,10 @@ function summarize(
   };
 }
 
+function formatRunEvaluationLog(result: RunEvaluationResult): string {
+  return `Run #${result.runId} (${result.workflowName}, attempt ${result.attempt}): ${result.decision} (${result.reason})${result.nextEligibleAt ? ` nextEligibleAt=${result.nextEligibleAt}` : ''}`;
+}
+
 export async function runAction(
   config: ActionConfig,
   client: GitHubApiClient,
@@ -468,9 +472,7 @@ export async function runAction(
       nowMs,
       shouldCheckSelector,
     );
-    logger.info(
-      `Run #${result.runId} (${result.workflowName}, attempt ${result.attempt}): ${result.decision} (${result.reason})`,
-    );
+    logger.info(formatRunEvaluationLog(result));
     return summarize('single-run', [result]);
   }
 
@@ -567,9 +569,7 @@ export async function runAction(
         reason: `run-api-error:${status}`,
       };
     }
-    logger.info(
-      `Run #${res.runId} (${res.workflowName}, attempt ${res.attempt}): ${res.decision} (${res.reason})${res.nextEligibleAt ? ` nextEligibleAt=${res.nextEligibleAt}` : ''}`,
-    );
+    logger.info(formatRunEvaluationLog(res));
     results.push(res);
   }
 

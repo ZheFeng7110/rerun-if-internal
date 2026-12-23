@@ -132,6 +132,8 @@ jobs:
 | `skipped-count` | 被跳过的 run 数量 |
 | `results` | JSON 数组，记录每个 run 的判定结果、失败 job ID、重试阶段与 `nextEligibleAt` |
 
+此外，Action 还会将执行状态日志（运行模式、候选数量、重跑/dry-run 提示以及每个 run 的判定结果）写入 workflow run 的“摘要”页面（`GITHUB_STEP_SUMMARY`）。
+
 扫描时，如果评估某个 run 的请求返回 HTTP 404、410 或 422，Action 会将该 run 记为 `skipped`，在 `reason` 中注明原因（如 `run-api-error:404`），然后继续扫描。认证失败、权限不足或触发限流仍会使 Action 失败。若候选任务缺少有效的 `check_run_url`，无法核实平台错误，该任务会计入其他失败。
 
 ## 已知限制
